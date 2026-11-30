@@ -851,7 +851,9 @@ describe('dsh-music-player /dir route', () => {
       await handler(makeReq({ url: '/dsh-music/dir?path=' + encodeURIComponent(root) }), res)
       const data = JSON.parse(res.body)
       expect(res.status).toBe(200)
-      expect(data.up).toBe(null)
+      // On Windows the filesystem root is a drive root (e.g. "C:\"); its parent
+      // is the drive-list sentinel, not null. On POSIX "/" is the real root.
+      expect(data.up).toBe(process.platform === 'win32' ? '__drives__' : null)
     } finally { cleanup() }
   })
 
