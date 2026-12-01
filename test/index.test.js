@@ -595,6 +595,110 @@ describe('dsh-music-player host routes', () => {
     } finally { cleanup() }
   })
 
+  it('播放器收藏：GET 返回空集合（含固定「我喜欢」），toggle 幂等加入/取消', async () => {
+    const { handler, cleanup } = boot()
+    try {
+      const list = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/collection' }), list)
+      const d = JSON.parse(list.body)
+      expect(d.ok).toBe(true)
+      expect(d.items).toEqual({})
+      expect(d.playlists).toHaveLength(1)
+      expect(d.playlists[0]).toMatchObject({ id: 'col-fav', name: '我喜欢', fixed: true, count: 0, trackKeys: [] })
+
+      const add = makeRes()
+      await handler(makeReq({
+        method: 'POST', url: '/dsh-music/collection/toggle',
+        body: JSON.stringify({ entry: { source: 'qq', id: '003abc', title: '稻香' } }),
+      }), add)
+      const ad = JSON.parse(add.body)
+      expect(ad.ok).toBe(true)
+      expect(ad.added).toBe(true)
+      expect(ad.items['qq:003abc']).toMatchObject({ source: 'qq', id: '003abc', title: '稻香' })
+      expect(ad.playlists[0].count).toBe(1)
+      expect(ad.playlists[0].trackKeys).toEqual(['qq:003abc'])
+
+      // 幂等：同一条目再 toggle 即取消收藏，并从「我喜欢」移除。
+      const del = makeRes()
+      await handler(makeReq({
+        method: 'POST', url: '/dsh-music/collection/toggle',
+        body: JSON.stringify({ entry: { source: 'qq', id: '003abc', title: '稻香' } }),
+      }), del)
+      const dd = JSON.parse(del.body)
+      expect(dd.ok).toBe(true)
+      expect(dd.added).toBe(false)
+      expect(dd.items).toEqual({})
+      expect(dd.playlists[0].count).toBe(0)
+
+      // 非法来源（网络电台不在索引白名单里）→ 400。
+      const bad = makeRes()
+      await handler(makeReq({
+        method: 'POST', url: '/dsh-music/collection/toggle',
+        body: JSON.stringify({ entry: { source: 'radio', id: 'x1', title: '台' } }),
+      }), bad)
+      expect(bad.status).toBe(400)
+      expect(JSON.parse(bad.body).ok).toBe(false)
+    } finally { cleanup() }
+  })
+
+  it('播放器收藏歌单：create/add/rename/remove/delete 全链路 + 固定歌单不可删', async () => {
+    const { handler, cleanup } = boot()
+    const post = async (url, body) => {
+      const res = makeRes()
+      await handler(makeReq({ method: 'POST', url, body: JSON.stringify(body) }), res)
+      return res
+    }
+    try {
+      const entry = (source, id, title) => ({ source, id, title })
+      for (const [source, id, title] of [
+        ['qq', '003abc', '稻香'],
+        ['bili', 'BV1GJ411x7h7', 'B站测试视频'],
+        ['local', 'C:\\Users\\test\\Music\\a.mp3', '本地测试曲'],
+      ]) {
+        const res = await post('/dsh-music/collection/toggle', { entry: entry(source, id, title) })
+        expect(JSON.parse(res.body).ok).toBe(true)
+      }
+      const created = await post('/dsh-music/collection/playlist/create', { name: '通勤' })
+      const cd = JSON.parse(created.body)
+      expect(cd.ok).toBe(true)
+      expect(cd.playlist).toMatchObject({ name: '通勤', fixed: false, trackKeys: [] })
+      const plId = cd.playlist.id
+
+      const add = await post('/dsh-music/collection/playlist/add', { id: plId, keys: ['qq:003abc', 'bili:BV1GJ411x7h7'] })
+      const addD = JSON.parse(add.body)
+      expect(addD.ok).toBe(true)
+      expect(addD.playlist.trackKeys).toHaveLength(2)
+
+      // 未收藏的键不会进歌单（addToPlaylist 只收集合内的条目）。
+      const addMissing = await post('/dsh-music/collection/playlist/add', { id: plId, keys: ['qq:zzz999'] })
+      expect(JSON.parse(addMissing.body).ok).toBe(true)
+
+      const renamed = await post('/dsh-music/collection/playlist/rename', { id: plId, name: '通勤2' })
+      expect(JSON.parse(renamed.body).ok).toBe(true)
+      expect(JSON.parse(renamed.body).playlist.name).toBe('通勤2')
+
+      const removed = await post('/dsh-music/collection/playlist/remove', { id: plId, keys: ['qq:003abc'] })
+      expect(JSON.parse(removed.body).ok).toBe(true)
+      expect(JSON.parse(removed.body).playlist.trackKeys).toHaveLength(1)
+
+      const delFixed = await post('/dsh-music/collection/playlist/delete', { id: 'col-fav' })
+      expect(delFixed.status).toBe(400)
+      expect(JSON.parse(delFixed.body).ok).toBe(false)
+
+      const delMissing = await post('/dsh-music/collection/playlist/delete', { id: 'pl-not-exist' })
+      expect(delMissing.status).toBe(404)
+
+      const del = await post('/dsh-music/collection/playlist/delete', { id: plId })
+      expect(JSON.parse(del.body).ok).toBe(true)
+
+      const final = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/collection' }), final)
+      const fd = JSON.parse(final.body)
+      expect(fd.playlists.map((p) => p.id)).toEqual(['col-fav'])
+      expect(Object.keys(fd.items)).toHaveLength(3)
+    } finally { cleanup() }
+  })
+
   it('accepts the lyric fx pref through the allowlist, drops invalid fx and non-config keys (persistence regression)', async () => {
     // 回归：新配置键若漏出 Host 白名单，POST 会被 sanitizePrefs 静默丢弃，
     // 表现为「歌词动效设置刷新后重置」。fx 必须能存、能 GET 回读；

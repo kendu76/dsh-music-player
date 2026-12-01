@@ -124,6 +124,8 @@ let bookTextFixture = ''
 let qqLoggedIn = false
 // test hook: records /dsh-music/qq/fav POST bodies (action/song) for assertion.
 let favCalls = []
+// test hook: records /dsh-music/collection/toggle POST bodies（播放器收藏星标）。
+let collectionTogglePosts = []
 // test hook: records /dsh-music/qq/playlist-delete POST bodies (dirId) + delete outcome.
 let delPlaylistCalls = []
 // test hook: makes the next /dsh-music/qq/playlist-delete POST fail (ok:false).
@@ -413,6 +415,27 @@ async function fetchStub(url, opts) {
   if (u.startsWith('/dsh-music/bili/search')) {
     return jsonRes({ ok: true, results: [{ id: 'BV1GJ411x7h7', bvid: 'BV1GJ411x7h7', title: 'B站测试视频', artists: ['UP主甲'], interval: 213, fee: 0, source: 'bili' }], total: 1, page: 1 })
   }
+  // 播放器收藏：整份快照 + toggle 回显（面板/星标测试用）。
+  if (u === '/dsh-music/collection' && (!o || !o.method || o.method === 'GET')) {
+    return jsonRes({ ok: true, ...(manifest.collection || { version: 1, rev: 0, items: {}, playlists: [] }) })
+  }
+  if (u === '/dsh-music/collection/toggle' && o && o.method === 'POST') {
+    const body = JSON.parse(o.body || '{}')
+    const e = body.entry || {}
+    const key = String(e.source) + ':' + String(e.id)
+    const items = { ...((manifest.collection || {}).items || {}) }
+    const added = !items[key]
+    if (added) items[key] = { source: e.source, id: e.id, title: e.title || e.id, artists: e.artists || [], album: '', cover: '', duration: 0, addedAt: 1 }
+    else delete items[key]
+    const playlists = ((manifest.collection || {}).playlists || []).map((p) => ({
+      ...p,
+      trackKeys: added ? [...(p.trackKeys || []), key] : (p.trackKeys || []).filter((k) => k !== key),
+    })).map((p) => ({ ...p, count: p.trackKeys.length }))
+    const next = { version: 1, rev: ((manifest.collection && manifest.collection.rev) || 0) + 1, items, playlists }
+    manifest.collection = next
+    collectionTogglePosts.push(body)
+    return jsonRes({ ok: true, added, ...next })
+  }
   return jsonRes({})
 }
 
@@ -494,6 +517,16 @@ function baseManifest() {
       makePlaylist('pl-fav', '我最喜欢', true, []),
       makePlaylist('pl-1', '通勤', false, ['/music/a.mp3']),
     ],
+    // 播放器收藏（跨渠道索引）：manifest 自带整份快照，首屏即可渲染星标。
+    collection: {
+      version: 1, rev: 1,
+      items: {
+        'qq:003abc': { source: 'qq', id: '003abc', title: '稻香', artists: ['周杰伦'], album: '叶惠美', cover: '', duration: 223, addedAt: 1 },
+      },
+      playlists: [
+        { id: 'col-fav', name: '我喜欢', fixed: true, count: 1, trackKeys: ['qq:003abc'] },
+      ],
+    },
   }
 }
 
@@ -519,6 +552,7 @@ beforeEach(async () => {
   bookCharOffsetsById = {}
   qqLoggedIn = false
   favCalls = []
+  collectionTogglePosts = []
   delPlaylistCalls = []
   delPlaylistFail = false
   qqFetchLog = []
@@ -1261,6 +1295,48 @@ describe('dsh-music-player client render smoke', () => {
     act(() => { mineTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     expect(biliPane.textContent).toContain('登录后可查看')
+  })
+
+  it('播放器收藏 tab：跨渠道「我喜欢」可打开，条目显示来源，点 ★ 触发取消收藏', async () => {
+    // 回归：收藏是本地跨渠道索引（manifest 自带快照）。面板应能直接看到「我喜欢」里的
+    // 条目与来源渠道；条目的 ★ 走 POST /collection/toggle 取消收藏。
+    vi.resetModules()
+    await bootClient()
+    const bar = registered.find((r) => r.id === 'music-player-bar').elementFactory()
+    const panel = registered.find((r) => r.id === 'music-player-panel').elementFactory()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    act(() => { root.render(React.createElement('div', null, bar, panel)) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    act(() => { container.querySelector('button[title="打开播放列表"]').dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    const colTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === '播放器收藏')
+    expect(colTab).toBeTruthy()
+    act(() => { colTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    const pane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    expect(pane).toBeTruthy()
+    expect(pane.textContent).toContain('共 1 首收藏')
+    const favCard = [...pane.querySelectorAll('.dsh-music-playlist-card')].find((c) => c.textContent.includes('我喜欢'))
+    expect(favCard).toBeTruthy()
+    expect(favCard.textContent).toContain('1 首')
+
+    // 打开「我喜欢」详情：条目显示曲名与来源渠道
+    act(() => { favCard.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(pane.textContent).toContain('稻香')
+    expect(pane.textContent).toContain('QQ')
+    expect(pane.textContent).toContain('▶ 播放全部')
+
+    // ★ = 取消收藏（POST /collection/toggle，entry 带 source/id）
+    const star = [...pane.querySelectorAll('.dsh-music-playlist-mini')].find((b) => b.textContent === '★')
+    expect(star).toBeTruthy()
+    act(() => { star.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    expect(collectionTogglePosts).toHaveLength(1)
+    expect(collectionTogglePosts[0].entry).toMatchObject({ source: 'qq', id: '003abc' })
   })
 
   it('电台 tab：中文电台视图实时加载 CN 目录，纯流可播、HLS 台灰显不可播', async () => {
@@ -9161,7 +9237,8 @@ describe('dsh-music-player client render smoke', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     // 「我的歌单」是默认 tab：自建歌单有 ✕ 删除按钮、收藏歌单有 ☆ 取消收藏按钮、
     // 系统默认歌单（我喜欢）没有删除按钮。
-    const cards = [...container.querySelectorAll('.dsh-music-playlist-card')]
+    const kgPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => (p.style.display || '') !== 'none') || container;
+    const cards = [...kgPane.querySelectorAll('.dsh-music-playlist-card')]
     expect(cards.length).toBe(3)
     const ownCard = cards.find((c) => c.textContent.includes('我的自建歌单'))
     const defCard = cards.find((c) => c.textContent.includes('我喜欢'))
@@ -9186,7 +9263,6 @@ describe('dsh-music-player client render smoke', () => {
     expect(colDel.textContent).toBe('☆')
     expect(colDel.className).toContain('uncollect')
     // 打开「收藏」歌单详情：歌曲行是「＋ 加入我的歌单」，而不是「− 移除」
-    const kgPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => (p.style.display || '') !== 'none') || container;
     act(() => { colCard.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     const removeBtns = [...kgPane.querySelectorAll('.dsh-music-playlist-mini.remove')]
@@ -9320,7 +9396,8 @@ describe('dsh-music-player client render smoke', () => {
     act(() => { kgTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     // 「我的歌单」是默认 tab：我喜欢 → <img>（内嵌爱心封面）；默认收藏 → 音符占位；有封面 → <img>
-    const cards = [...container.querySelectorAll('.dsh-music-playlist-card')]
+    const kgPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => (p.style.display || '') !== 'none') || container
+    const cards = [...kgPane.querySelectorAll('.dsh-music-playlist-card')]
     expect(cards.length).toBe(3)
     const likeCard = cards.find((c) => c.textContent.includes('我喜欢'))
     const defCard = cards.find((c) => c.textContent.includes('默认收藏'))
