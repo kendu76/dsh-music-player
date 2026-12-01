@@ -503,6 +503,202 @@ describe('dsh-music-player host routes', () => {
     } finally { cleanup() }
   })
 
+  it('accepts Bilibili-related prefs (bili-playback / bili-history) through the allowlist (persistence regression)', async () => {
+    // 回归：B 站「当前播放」+ 搜索历史曾漏出 Host 白名单，POST 被 sanitizePrefs 静默丢弃，
+    // 表现为「播 B 站时刷新页面，播放条掉回上一个来源」。bili-playback / bili-history 必须
+    // 能存、能 GET 回读——否则 B 站续播数据不落盘。
+    const { handler, cleanup } = boot()
+    try {
+      const res = makeRes()
+      await handler(
+        makeReq({ method: 'POST', url: '/dsh-music/prefs', body: JSON.stringify({ prefs: {
+          'dsh-music-bili-playback': JSON.stringify({ id: 'bili:BV1GJ411x7h7', name: '【纪录片】', artists: ['UP主'], position: 7, duration: 213, queue: [{ id: 'BV1GJ411x7h7', bvid: 'BV1GJ411x7h7', title: '【纪录片】', artists: ['UP主'], fee: 0, source: 'bili' }], source: '在线', ts: 1234567890 }),
+          'dsh-music-bili-history': JSON.stringify(['周杰伦', '纪录片']),
+        } }) }),
+        res,
+      )
+      const d = JSON.parse(res.body)
+      expect(d.ok).toBe(true)
+      const saved = JSON.parse(d.prefs['dsh-music-bili-playback'])
+      expect(saved.id).toBe('bili:BV1GJ411x7h7')
+      expect(saved.queue[0].bvid).toBe('BV1GJ411x7h7')
+      expect(JSON.parse(d.prefs['dsh-music-bili-history'])).toContain('周杰伦')
+      // GET 回读：快照里确实持久化了 B 站记录
+      const g = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/prefs' }), g)
+      const gd = JSON.parse(g.body)
+      expect(JSON.parse(gd.prefs['dsh-music-bili-playback']).id).toBe('bili:BV1GJ411x7h7')
+      expect(JSON.parse(gd.prefs['dsh-music-bili-history'])).toContain('纪录片')
+    } finally { cleanup() }
+  })
+
+  it('bili 写路由（create/delete/add/remove）未登录返回 401、缺参返回 400（不发外部请求）', async () => {
+    // B 站收藏夹写操作：与网易云同门禁——未登录（无 cookie 文件）必须 401 且不发外部请求；
+    // 参数不合法必须 400（先校验参数，再校验登录态）。
+    const { handler, cleanup } = boot()
+    try {
+      for (const [url, body] of [
+        ['/dsh-music/bili/playlist-create', JSON.stringify({ name: '测试收藏夹' })],
+        ['/dsh-music/bili/playlist-delete', JSON.stringify({ id: '123' })],
+        ['/dsh-music/bili/playlist-add', JSON.stringify({ id: '123', songIds: ['BV1GJ411x7h7'] })],
+        ['/dsh-music/bili/playlist-remove', JSON.stringify({ id: '123', songIds: ['BV1GJ411x7h7'] })],
+      ]) {
+        const res = makeRes()
+        await handler(makeReq({ method: 'POST', url, body }), res)
+        const d = JSON.parse(res.body)
+        expect(res.status).toBe(401)
+        expect(d.ok).toBe(false)
+        expect(d.error).toContain('未登录')
+      }
+      const bad = [
+        ['/dsh-music/bili/playlist-create', JSON.stringify({ name: '' })],
+        ['/dsh-music/bili/playlist-delete', JSON.stringify({ id: 'abc' })],
+        ['/dsh-music/bili/playlist-add', JSON.stringify({ id: '123' })],
+        ['/dsh-music/bili/playlist-remove', JSON.stringify({ id: '123', songIds: [] })],
+      ]
+      for (const [url, body] of bad) {
+        const res = makeRes()
+        await handler(makeReq({ method: 'POST', url, body }), res)
+        const d = JSON.parse(res.body)
+        expect(res.status).toBe(400)
+        expect(d.ok).toBe(false)
+      }
+    } finally { cleanup() }
+  })
+
+  it('bili 只读路由的非法参数在触网前就被拒绝，未登录不泄露登录信息', async () => {
+    // play / lyric / top-songs / playlist 详情：id 不合法一律 400（早于任何上游请求）；
+    // status 在未登录时只返回 loggedIn:false，不返回 cookie/mid。
+    const { handler, cleanup } = boot()
+    try {
+      // play 的 400 是 writeHead(400)+end()，响应体为空
+      const playRes = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/bili/play/not-a-bvid' }), playRes)
+      expect(playRes.status).toBe(400)
+      for (const url of [
+        '/dsh-music/bili/lyric?id=not-a-bvid',
+        '/dsh-music/bili/top-songs?rankId=abc',
+        '/dsh-music/bili/playlist/not-an-id',
+      ]) {
+        const res = makeRes()
+        await handler(makeReq({ method: 'GET', url }), res)
+        const d = JSON.parse(res.body)
+        expect(res.status).toBe(400)
+        expect(d.ok).toBe(false)
+      }
+      const st = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/bili/status' }), st)
+      const sd = JSON.parse(st.body)
+      expect(sd.loggedIn).toBe(false)
+      expect(sd.mid).toBeFalsy()
+      expect(sd.nickname).toBeFalsy()
+    } finally { cleanup() }
+  })
+
+  it('播放器收藏：GET 返回空集合（含固定「我喜欢」），toggle 幂等加入/取消', async () => {
+    const { handler, cleanup } = boot()
+    try {
+      const list = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/collection' }), list)
+      const d = JSON.parse(list.body)
+      expect(d.ok).toBe(true)
+      expect(d.items).toEqual({})
+      expect(d.playlists).toHaveLength(1)
+      expect(d.playlists[0]).toMatchObject({ id: 'col-fav', name: '我喜欢', fixed: true, count: 0, trackKeys: [] })
+
+      const add = makeRes()
+      await handler(makeReq({
+        method: 'POST', url: '/dsh-music/collection/toggle',
+        body: JSON.stringify({ entry: { source: 'qq', id: '003abc', title: '稻香' } }),
+      }), add)
+      const ad = JSON.parse(add.body)
+      expect(ad.ok).toBe(true)
+      expect(ad.added).toBe(true)
+      expect(ad.items['qq:003abc']).toMatchObject({ source: 'qq', id: '003abc', title: '稻香' })
+      expect(ad.playlists[0].count).toBe(1)
+      expect(ad.playlists[0].trackKeys).toEqual(['qq:003abc'])
+
+      // 幂等：同一条目再 toggle 即取消收藏，并从「我喜欢」移除。
+      const del = makeRes()
+      await handler(makeReq({
+        method: 'POST', url: '/dsh-music/collection/toggle',
+        body: JSON.stringify({ entry: { source: 'qq', id: '003abc', title: '稻香' } }),
+      }), del)
+      const dd = JSON.parse(del.body)
+      expect(dd.ok).toBe(true)
+      expect(dd.added).toBe(false)
+      expect(dd.items).toEqual({})
+      expect(dd.playlists[0].count).toBe(0)
+
+      // 非法来源（网络电台不在索引白名单里）→ 400。
+      const bad = makeRes()
+      await handler(makeReq({
+        method: 'POST', url: '/dsh-music/collection/toggle',
+        body: JSON.stringify({ entry: { source: 'radio', id: 'x1', title: '台' } }),
+      }), bad)
+      expect(bad.status).toBe(400)
+      expect(JSON.parse(bad.body).ok).toBe(false)
+    } finally { cleanup() }
+  })
+
+  it('播放器收藏歌单：create/add/rename/remove/delete 全链路 + 固定歌单不可删', async () => {
+    const { handler, cleanup } = boot()
+    const post = async (url, body) => {
+      const res = makeRes()
+      await handler(makeReq({ method: 'POST', url, body: JSON.stringify(body) }), res)
+      return res
+    }
+    try {
+      const entry = (source, id, title) => ({ source, id, title })
+      for (const [source, id, title] of [
+        ['qq', '003abc', '稻香'],
+        ['bili', 'BV1GJ411x7h7', 'B站测试视频'],
+        ['local', 'C:\\Users\\test\\Music\\a.mp3', '本地测试曲'],
+      ]) {
+        const res = await post('/dsh-music/collection/toggle', { entry: entry(source, id, title) })
+        expect(JSON.parse(res.body).ok).toBe(true)
+      }
+      const created = await post('/dsh-music/collection/playlist/create', { name: '通勤' })
+      const cd = JSON.parse(created.body)
+      expect(cd.ok).toBe(true)
+      expect(cd.playlist).toMatchObject({ name: '通勤', fixed: false, trackKeys: [] })
+      const plId = cd.playlist.id
+
+      const add = await post('/dsh-music/collection/playlist/add', { id: plId, keys: ['qq:003abc', 'bili:BV1GJ411x7h7'] })
+      const addD = JSON.parse(add.body)
+      expect(addD.ok).toBe(true)
+      expect(addD.playlist.trackKeys).toHaveLength(2)
+
+      // 未收藏的键不会进歌单（addToPlaylist 只收集合内的条目）。
+      const addMissing = await post('/dsh-music/collection/playlist/add', { id: plId, keys: ['qq:zzz999'] })
+      expect(JSON.parse(addMissing.body).ok).toBe(true)
+
+      const renamed = await post('/dsh-music/collection/playlist/rename', { id: plId, name: '通勤2' })
+      expect(JSON.parse(renamed.body).ok).toBe(true)
+      expect(JSON.parse(renamed.body).playlist.name).toBe('通勤2')
+
+      const removed = await post('/dsh-music/collection/playlist/remove', { id: plId, keys: ['qq:003abc'] })
+      expect(JSON.parse(removed.body).ok).toBe(true)
+      expect(JSON.parse(removed.body).playlist.trackKeys).toHaveLength(1)
+
+      const delFixed = await post('/dsh-music/collection/playlist/delete', { id: 'col-fav' })
+      expect(delFixed.status).toBe(400)
+      expect(JSON.parse(delFixed.body).ok).toBe(false)
+
+      const delMissing = await post('/dsh-music/collection/playlist/delete', { id: 'pl-not-exist' })
+      expect(delMissing.status).toBe(404)
+
+      const del = await post('/dsh-music/collection/playlist/delete', { id: plId })
+      expect(JSON.parse(del.body).ok).toBe(true)
+
+      const final = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/collection' }), final)
+      const fd = JSON.parse(final.body)
+      expect(fd.playlists.map((p) => p.id)).toEqual(['col-fav'])
+      expect(Object.keys(fd.items)).toHaveLength(3)
+    } finally { cleanup() }
+  })
+
   it('accepts the lyric fx pref through the allowlist, drops invalid fx and non-config keys (persistence regression)', async () => {
     // 回归：新配置键若漏出 Host 白名单，POST 会被 sanitizePrefs 静默丢弃，
     // 表现为「歌词动效设置刷新后重置」。fx 必须能存、能 GET 回读；
@@ -851,7 +1047,9 @@ describe('dsh-music-player /dir route', () => {
       await handler(makeReq({ url: '/dsh-music/dir?path=' + encodeURIComponent(root) }), res)
       const data = JSON.parse(res.body)
       expect(res.status).toBe(200)
-      expect(data.up).toBe(null)
+      // On Windows the filesystem root is a drive root (e.g. "C:\"); its parent
+      // is the drive-list sentinel, not null. On POSIX "/" is the real root.
+      expect(data.up).toBe(process.platform === 'win32' ? '__drives__' : null)
     } finally { cleanup() }
   })
 

@@ -124,6 +124,8 @@ let bookTextFixture = ''
 let qqLoggedIn = false
 // test hook: records /dsh-music/qq/fav POST bodies (action/song) for assertion.
 let favCalls = []
+// test hook: records /dsh-music/collection/toggle POST bodies（播放器收藏星标）。
+let collectionTogglePosts = []
 // test hook: records /dsh-music/qq/playlist-delete POST bodies (dirId) + delete outcome.
 let delPlaylistCalls = []
 // test hook: makes the next /dsh-music/qq/playlist-delete POST fail (ok:false).
@@ -401,6 +403,39 @@ async function fetchStub(url, opts) {
     if (pl) { pl.count = 0; pl.missing = 0; pl.tracks = [] }
     return jsonRes({ ok: true, cleared: 1, playlist: pl })
   }
+  // B 站：匿名状态 + 推荐/分类/分区榜/搜索夹具（面板测试用）
+  if (u === '/dsh-music/bili/status') return jsonRes({ loggedIn: false, mid: '', nickname: '', avatar: '', level: 0 })
+  if (u === '/dsh-music/bili/playlists') {
+    return jsonRes({ ok: true, playlists: [
+      { id: '1052622027', name: 'B站测试收藏夹', creator: 'UP主甲', cover: '', trackCount: 2, playCount: 1000, description: '公开收藏夹', source: 'bili', link: '', kind: 'own' },
+    ] })
+  }
+  if (u === '/dsh-music/bili/playlist-categories') return jsonRes({ ok: true, categories: [{ id: '3', name: '音乐', group: 'B 站分区' }] })
+  if (u === '/dsh-music/bili/top-lists') return jsonRes({ ok: true, groups: [{ id: '', name: '', toplists: [{ id: '3', name: '音乐', intro: '', cover: '' }] }] })
+  if (u.startsWith('/dsh-music/bili/search')) {
+    return jsonRes({ ok: true, results: [{ id: 'BV1GJ411x7h7', bvid: 'BV1GJ411x7h7', title: 'B站测试视频', artists: ['UP主甲'], interval: 213, fee: 0, source: 'bili' }], total: 1, page: 1 })
+  }
+  // 播放器收藏：整份快照 + toggle 回显（面板/星标测试用）。
+  if (u === '/dsh-music/collection' && (!o || !o.method || o.method === 'GET')) {
+    return jsonRes({ ok: true, ...(manifest.collection || { version: 1, rev: 0, items: {}, playlists: [] }) })
+  }
+  if (u === '/dsh-music/collection/toggle' && o && o.method === 'POST') {
+    const body = JSON.parse(o.body || '{}')
+    const e = body.entry || {}
+    const key = String(e.source) + ':' + String(e.id)
+    const items = { ...((manifest.collection || {}).items || {}) }
+    const added = !items[key]
+    if (added) items[key] = { source: e.source, id: e.id, title: e.title || e.id, artists: e.artists || [], album: '', cover: '', duration: 0, addedAt: 1 }
+    else delete items[key]
+    const playlists = ((manifest.collection || {}).playlists || []).map((p) => ({
+      ...p,
+      trackKeys: added ? [...(p.trackKeys || []), key] : (p.trackKeys || []).filter((k) => k !== key),
+    })).map((p) => ({ ...p, count: p.trackKeys.length }))
+    const next = { version: 1, rev: ((manifest.collection && manifest.collection.rev) || 0) + 1, items, playlists }
+    manifest.collection = next
+    collectionTogglePosts.push(body)
+    return jsonRes({ ok: true, added, ...next })
+  }
   return jsonRes({})
 }
 
@@ -482,6 +517,16 @@ function baseManifest() {
       makePlaylist('pl-fav', '我最喜欢', true, []),
       makePlaylist('pl-1', '通勤', false, ['/music/a.mp3']),
     ],
+    // 播放器收藏（跨渠道索引）：manifest 自带整份快照，首屏即可渲染星标。
+    collection: {
+      version: 1, rev: 1,
+      items: {
+        'qq:003abc': { source: 'qq', id: '003abc', title: '稻香', artists: ['周杰伦'], album: '叶惠美', cover: '', duration: 223, addedAt: 1 },
+      },
+      playlists: [
+        { id: 'col-fav', name: '我喜欢', fixed: true, count: 1, trackKeys: ['qq:003abc'] },
+      ],
+    },
   }
 }
 
@@ -507,6 +552,7 @@ beforeEach(async () => {
   bookCharOffsetsById = {}
   qqLoggedIn = false
   favCalls = []
+  collectionTogglePosts = []
   delPlaylistCalls = []
   delPlaylistFail = false
   qqFetchLog = []
@@ -830,10 +876,14 @@ describe('dsh-music-player client render smoke', () => {
     expect(radioTab).toBeTruthy()
     act(() => { radioTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const searchTab = await waitForText(container, '.dsh-music-qq-viewtab', '搜索')
+    // B 站面板（匿名可浏览）也常驻渲染同名 viewtab/input → 查询限定在「当前可见」的电台面板内
+    // （display:none 的 pane 仍在 DOM，全局 querySelectorAll 会先命中排在电台前面的 B 站面板）。
+    const radioPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    expect(radioPane).toBeTruthy()
+    const searchTab = await waitForText(radioPane, '.dsh-music-qq-viewtab', '搜索')
     act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const input = container.querySelector('.dsh-music-qq-input')
+    const input = radioPane.querySelector('.dsh-music-qq-input')
     expect(input).toBeTruthy()
 
     // 搜索「China」→ 出现 station 行
@@ -845,7 +895,7 @@ describe('dsh-music-player client render smoke', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const row = await waitForText(container, '.dsh-music-qq-station-name', 'China Plus')
+    const row = await waitForText(radioPane, '.dsh-music-qq-station-name', 'China Plus')
     expect(row).toBeTruthy()
 
     // 点击行 → startRadioPlayback：audio.src 指向同源代理 + scope 置 radio
@@ -1002,10 +1052,12 @@ describe('dsh-music-player client render smoke', () => {
     const radioTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === '网络电台')
     act(() => { radioTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const searchTab = await waitForText(container, '.dsh-music-qq-viewtab', '搜索')
+    // B 站面板（匿名可浏览）也常驻渲染同名 viewtab/input → 查询限定在「当前可见」的电台面板内。
+    const radioPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    const searchTab = await waitForText(radioPane, '.dsh-music-qq-viewtab', '搜索')
     act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const input = container.querySelector('.dsh-music-qq-input')
+    const input = radioPane.querySelector('.dsh-music-qq-input')
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
       setter.call(input, 'China')
@@ -1013,7 +1065,7 @@ describe('dsh-music-player client render smoke', () => {
     })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
-    const row = await waitForText(container, '.dsh-music-qq-station-name', 'China Plus')
+    const row = await waitForText(radioPane, '.dsh-music-qq-station-name', 'China Plus')
     act(() => { row.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
 
@@ -1176,25 +1228,115 @@ describe('dsh-music-player client render smoke', () => {
     act(() => { container.querySelector('button[title="打开播放列表"]').dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     const radioTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === '网络电台')
     act(() => { radioTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
-    const topTab = [...container.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '热门电台')
+    // B 站面板（匿名可浏览）也常驻渲染同名 viewtab/input → 查询限定在「当前可见」的电台面板内。
+    const radioPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    const topTab = [...radioPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '热门电台')
     act(() => { topTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     // 等热门目录异步加载完成（多轮 act 提交，避免 waitForText 无 act 包裹不触发渲染）
     let topVisible = false
     for (let i = 0; i < 20 && !topVisible; i++) {
       await act(async () => { await new Promise((r) => setTimeout(r, 50)) })
-      topVisible = [...container.querySelectorAll('.dsh-music-qq-station-name')].some((b) => b.textContent.includes('热门台A'))
+      topVisible = [...radioPane.querySelectorAll('.dsh-music-qq-station-name')].some((b) => b.textContent.includes('热门台A'))
     }
     expect(topVisible).toBe(true)
 
     // 切到「搜索」：此刻尚未搜索 → 应显示引导提示，绝不该出现热门台列表
-    const searchTab = [...container.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '搜索')
+    const searchTab = [...radioPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '搜索')
     act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 120)) })
-    const empties = [...container.querySelectorAll('.dsh-music-empty')].map((e) => e.textContent)
-    const stations = [...container.querySelectorAll('.dsh-music-qq-station-name')].map((e) => e.textContent)
+    const empties = [...radioPane.querySelectorAll('.dsh-music-empty')].map((e) => e.textContent)
+    const stations = [...radioPane.querySelectorAll('.dsh-music-qq-station-name')].map((e) => e.textContent)
     expect(empties.some((t) => (t || '').includes('开始搜索'))).toBe(true)
     expect(stations.some((t) => t.includes('热门台A'))).toBe(false)
-    expect(container.querySelector('.dsh-music-qq-input')).toBeTruthy()
+    expect(radioPane.querySelector('.dsh-music-qq-input')).toBeTruthy()
+  })
+
+  it('B站 tab：匿名可浏览（无登录门禁），五个子视图与搜索入口正常', async () => {
+    // 回归：B 站是四源里唯一「不登录也能用」的——扫码只影响收藏夹；面板不应像
+    // QQ/酷狗/网易云那样先弹二维码门禁。默认落在「推荐」，也能切到 5 个子视图。
+    vi.resetModules()
+    await bootClient()
+    const bar = registered.find((r) => r.id === 'music-player-bar').elementFactory()
+    const panel = registered.find((r) => r.id === 'music-player-panel').elementFactory()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    act(() => { root.render(React.createElement('div', null, bar, panel)) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    act(() => { container.querySelector('button[title="打开播放列表"]').dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    const biliTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === 'B站')
+    expect(biliTab).toBeTruthy()
+    act(() => { biliTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    const biliPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    expect(biliPane).toBeTruthy()
+    // 未登录也没有门禁页：直接是普通面板，工具栏给「登录 B 站」入口
+    expect(biliPane.querySelector('.dsh-music-qq-login-btn')).toBeNull()
+    expect(biliPane.textContent).toContain('登录 B 站')
+    const tabs = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].map((b) => b.textContent)
+    expect(tabs).toEqual(['收藏夹', '推荐', '分区', '分区榜', '搜索'])
+
+    // 推荐视图渲染公开收藏夹卡片
+    const recTabBtn = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '推荐')
+    act(() => { recTabBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(await waitForText(biliPane, '.dsh-music-playlist-name', 'B站测试收藏夹')).toBeTruthy()
+
+    // 搜索视图：输入框出现（匿名可用）
+    const searchTab = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '搜索')
+    act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(biliPane.querySelector('.dsh-music-qq-input')).toBeTruthy()
+
+    // 收藏夹视图：未登录只给登录入口，而不是报错
+    const mineTab = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '收藏夹')
+    act(() => { mineTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(biliPane.textContent).toContain('登录后可查看')
+  })
+
+  it('播放器收藏 tab：跨渠道「我喜欢」可打开，条目显示来源，点 ★ 触发取消收藏', async () => {
+    // 回归：收藏是本地跨渠道索引（manifest 自带快照）。面板应能直接看到「我喜欢」里的
+    // 条目与来源渠道；条目的 ★ 走 POST /collection/toggle 取消收藏。
+    vi.resetModules()
+    await bootClient()
+    const bar = registered.find((r) => r.id === 'music-player-bar').elementFactory()
+    const panel = registered.find((r) => r.id === 'music-player-panel').elementFactory()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    act(() => { root.render(React.createElement('div', null, bar, panel)) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    act(() => { container.querySelector('button[title="打开播放列表"]').dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    const colTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === '播放器收藏')
+    expect(colTab).toBeTruthy()
+    act(() => { colTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    const pane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    expect(pane).toBeTruthy()
+    expect(pane.textContent).toContain('共 1 首收藏')
+    const favCard = [...pane.querySelectorAll('.dsh-music-playlist-card')].find((c) => c.textContent.includes('我喜欢'))
+    expect(favCard).toBeTruthy()
+    expect(favCard.textContent).toContain('1 首')
+
+    // 打开「我喜欢」详情：条目显示曲名与来源渠道
+    act(() => { favCard.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(pane.textContent).toContain('稻香')
+    expect(pane.textContent).toContain('QQ')
+    expect(pane.textContent).toContain('▶ 播放全部')
+
+    // ★ = 取消收藏（POST /collection/toggle，entry 带 source/id）
+    const star = [...pane.querySelectorAll('.dsh-music-playlist-mini')].find((b) => b.textContent === '★')
+    expect(star).toBeTruthy()
+    act(() => { star.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 30)) })
+    expect(collectionTogglePosts).toHaveLength(1)
+    expect(collectionTogglePosts[0].entry).toMatchObject({ source: 'qq', id: '003abc' })
   })
 
   it('电台 tab：中文电台视图实时加载 CN 目录，纯流可播、HLS 台灰显不可播', async () => {
@@ -9095,7 +9237,8 @@ describe('dsh-music-player client render smoke', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     // 「我的歌单」是默认 tab：自建歌单有 ✕ 删除按钮、收藏歌单有 ☆ 取消收藏按钮、
     // 系统默认歌单（我喜欢）没有删除按钮。
-    const cards = [...container.querySelectorAll('.dsh-music-playlist-card')]
+    const kgPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => (p.style.display || '') !== 'none') || container;
+    const cards = [...kgPane.querySelectorAll('.dsh-music-playlist-card')]
     expect(cards.length).toBe(3)
     const ownCard = cards.find((c) => c.textContent.includes('我的自建歌单'))
     const defCard = cards.find((c) => c.textContent.includes('我喜欢'))
@@ -9120,7 +9263,6 @@ describe('dsh-music-player client render smoke', () => {
     expect(colDel.textContent).toBe('☆')
     expect(colDel.className).toContain('uncollect')
     // 打开「收藏」歌单详情：歌曲行是「＋ 加入我的歌单」，而不是「− 移除」
-    const kgPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => (p.style.display || '') !== 'none') || container;
     act(() => { colCard.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     const removeBtns = [...kgPane.querySelectorAll('.dsh-music-playlist-mini.remove')]
@@ -9254,7 +9396,8 @@ describe('dsh-music-player client render smoke', () => {
     act(() => { kgTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     // 「我的歌单」是默认 tab：我喜欢 → <img>（内嵌爱心封面）；默认收藏 → 音符占位；有封面 → <img>
-    const cards = [...container.querySelectorAll('.dsh-music-playlist-card')]
+    const kgPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => (p.style.display || '') !== 'none') || container
+    const cards = [...kgPane.querySelectorAll('.dsh-music-playlist-card')]
     expect(cards.length).toBe(3)
     const likeCard = cards.find((c) => c.textContent.includes('我喜欢'))
     const defCard = cards.find((c) => c.textContent.includes('默认收藏'))
