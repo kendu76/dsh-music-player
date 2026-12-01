@@ -830,10 +830,14 @@ describe('dsh-music-player client render smoke', () => {
     expect(radioTab).toBeTruthy()
     act(() => { radioTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const searchTab = await waitForText(container, '.dsh-music-qq-viewtab', '搜索')
+    // B 站面板（匿名可浏览）也常驻渲染同名 viewtab/input → 查询限定在「当前可见」的电台面板内
+    // （display:none 的 pane 仍在 DOM，全局 querySelectorAll 会先命中排在电台前面的 B 站面板）。
+    const radioPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    expect(radioPane).toBeTruthy()
+    const searchTab = await waitForText(radioPane, '.dsh-music-qq-viewtab', '搜索')
     act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const input = container.querySelector('.dsh-music-qq-input')
+    const input = radioPane.querySelector('.dsh-music-qq-input')
     expect(input).toBeTruthy()
 
     // 搜索「China」→ 出现 station 行
@@ -845,7 +849,7 @@ describe('dsh-music-player client render smoke', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const row = await waitForText(container, '.dsh-music-qq-station-name', 'China Plus')
+    const row = await waitForText(radioPane, '.dsh-music-qq-station-name', 'China Plus')
     expect(row).toBeTruthy()
 
     // 点击行 → startRadioPlayback：audio.src 指向同源代理 + scope 置 radio
@@ -1002,10 +1006,12 @@ describe('dsh-music-player client render smoke', () => {
     const radioTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === '网络电台')
     act(() => { radioTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const searchTab = await waitForText(container, '.dsh-music-qq-viewtab', '搜索')
+    // B 站面板（匿名可浏览）也常驻渲染同名 viewtab/input → 查询限定在「当前可见」的电台面板内。
+    const radioPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    const searchTab = await waitForText(radioPane, '.dsh-music-qq-viewtab', '搜索')
     act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
-    const input = container.querySelector('.dsh-music-qq-input')
+    const input = radioPane.querySelector('.dsh-music-qq-input')
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
       setter.call(input, 'China')
@@ -1013,7 +1019,7 @@ describe('dsh-music-player client render smoke', () => {
     })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
     act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
-    const row = await waitForText(container, '.dsh-music-qq-station-name', 'China Plus')
+    const row = await waitForText(radioPane, '.dsh-music-qq-station-name', 'China Plus')
     act(() => { row.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
 
@@ -1176,25 +1182,27 @@ describe('dsh-music-player client render smoke', () => {
     act(() => { container.querySelector('button[title="打开播放列表"]').dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     const radioTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === '网络电台')
     act(() => { radioTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
-    const topTab = [...container.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '热门电台')
+    // B 站面板（匿名可浏览）也常驻渲染同名 viewtab/input → 查询限定在「当前可见」的电台面板内。
+    const radioPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    const topTab = [...radioPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '热门电台')
     act(() => { topTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     // 等热门目录异步加载完成（多轮 act 提交，避免 waitForText 无 act 包裹不触发渲染）
     let topVisible = false
     for (let i = 0; i < 20 && !topVisible; i++) {
       await act(async () => { await new Promise((r) => setTimeout(r, 50)) })
-      topVisible = [...container.querySelectorAll('.dsh-music-qq-station-name')].some((b) => b.textContent.includes('热门台A'))
+      topVisible = [...radioPane.querySelectorAll('.dsh-music-qq-station-name')].some((b) => b.textContent.includes('热门台A'))
     }
     expect(topVisible).toBe(true)
 
     // 切到「搜索」：此刻尚未搜索 → 应显示引导提示，绝不该出现热门台列表
-    const searchTab = [...container.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '搜索')
+    const searchTab = [...radioPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '搜索')
     act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     await act(async () => { await new Promise((r) => setTimeout(r, 120)) })
-    const empties = [...container.querySelectorAll('.dsh-music-empty')].map((e) => e.textContent)
-    const stations = [...container.querySelectorAll('.dsh-music-qq-station-name')].map((e) => e.textContent)
+    const empties = [...radioPane.querySelectorAll('.dsh-music-empty')].map((e) => e.textContent)
+    const stations = [...radioPane.querySelectorAll('.dsh-music-qq-station-name')].map((e) => e.textContent)
     expect(empties.some((t) => (t || '').includes('开始搜索'))).toBe(true)
     expect(stations.some((t) => t.includes('热门台A'))).toBe(false)
-    expect(container.querySelector('.dsh-music-qq-input')).toBeTruthy()
+    expect(radioPane.querySelector('.dsh-music-qq-input')).toBeTruthy()
   })
 
   it('电台 tab：中文电台视图实时加载 CN 目录，纯流可播、HLS 台灰显不可播', async () => {

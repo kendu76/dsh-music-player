@@ -503,6 +503,98 @@ describe('dsh-music-player host routes', () => {
     } finally { cleanup() }
   })
 
+  it('accepts Bilibili-related prefs (bili-playback / bili-history) through the allowlist (persistence regression)', async () => {
+    // 回归：B 站「当前播放」+ 搜索历史曾漏出 Host 白名单，POST 被 sanitizePrefs 静默丢弃，
+    // 表现为「播 B 站时刷新页面，播放条掉回上一个来源」。bili-playback / bili-history 必须
+    // 能存、能 GET 回读——否则 B 站续播数据不落盘。
+    const { handler, cleanup } = boot()
+    try {
+      const res = makeRes()
+      await handler(
+        makeReq({ method: 'POST', url: '/dsh-music/prefs', body: JSON.stringify({ prefs: {
+          'dsh-music-bili-playback': JSON.stringify({ id: 'bili:BV1GJ411x7h7', name: '【纪录片】', artists: ['UP主'], position: 7, duration: 213, queue: [{ id: 'BV1GJ411x7h7', bvid: 'BV1GJ411x7h7', title: '【纪录片】', artists: ['UP主'], fee: 0, source: 'bili' }], source: '在线', ts: 1234567890 }),
+          'dsh-music-bili-history': JSON.stringify(['周杰伦', '纪录片']),
+        } }) }),
+        res,
+      )
+      const d = JSON.parse(res.body)
+      expect(d.ok).toBe(true)
+      const saved = JSON.parse(d.prefs['dsh-music-bili-playback'])
+      expect(saved.id).toBe('bili:BV1GJ411x7h7')
+      expect(saved.queue[0].bvid).toBe('BV1GJ411x7h7')
+      expect(JSON.parse(d.prefs['dsh-music-bili-history'])).toContain('周杰伦')
+      // GET 回读：快照里确实持久化了 B 站记录
+      const g = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/prefs' }), g)
+      const gd = JSON.parse(g.body)
+      expect(JSON.parse(gd.prefs['dsh-music-bili-playback']).id).toBe('bili:BV1GJ411x7h7')
+      expect(JSON.parse(gd.prefs['dsh-music-bili-history'])).toContain('纪录片')
+    } finally { cleanup() }
+  })
+
+  it('bili 写路由（create/delete/add/remove）未登录返回 401、缺参返回 400（不发外部请求）', async () => {
+    // B 站收藏夹写操作：与网易云同门禁——未登录（无 cookie 文件）必须 401 且不发外部请求；
+    // 参数不合法必须 400（先校验参数，再校验登录态）。
+    const { handler, cleanup } = boot()
+    try {
+      for (const [url, body] of [
+        ['/dsh-music/bili/playlist-create', JSON.stringify({ name: '测试收藏夹' })],
+        ['/dsh-music/bili/playlist-delete', JSON.stringify({ id: '123' })],
+        ['/dsh-music/bili/playlist-add', JSON.stringify({ id: '123', songIds: ['BV1GJ411x7h7'] })],
+        ['/dsh-music/bili/playlist-remove', JSON.stringify({ id: '123', songIds: ['BV1GJ411x7h7'] })],
+      ]) {
+        const res = makeRes()
+        await handler(makeReq({ method: 'POST', url, body }), res)
+        const d = JSON.parse(res.body)
+        expect(res.status).toBe(401)
+        expect(d.ok).toBe(false)
+        expect(d.error).toContain('未登录')
+      }
+      const bad = [
+        ['/dsh-music/bili/playlist-create', JSON.stringify({ name: '' })],
+        ['/dsh-music/bili/playlist-delete', JSON.stringify({ id: 'abc' })],
+        ['/dsh-music/bili/playlist-add', JSON.stringify({ id: '123' })],
+        ['/dsh-music/bili/playlist-remove', JSON.stringify({ id: '123', songIds: [] })],
+      ]
+      for (const [url, body] of bad) {
+        const res = makeRes()
+        await handler(makeReq({ method: 'POST', url, body }), res)
+        const d = JSON.parse(res.body)
+        expect(res.status).toBe(400)
+        expect(d.ok).toBe(false)
+      }
+    } finally { cleanup() }
+  })
+
+  it('bili 只读路由的非法参数在触网前就被拒绝，未登录不泄露登录信息', async () => {
+    // play / lyric / top-songs / playlist 详情：id 不合法一律 400（早于任何上游请求）；
+    // status 在未登录时只返回 loggedIn:false，不返回 cookie/mid。
+    const { handler, cleanup } = boot()
+    try {
+      // play 的 400 是 writeHead(400)+end()，响应体为空
+      const playRes = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/bili/play/not-a-bvid' }), playRes)
+      expect(playRes.status).toBe(400)
+      for (const url of [
+        '/dsh-music/bili/lyric?id=not-a-bvid',
+        '/dsh-music/bili/top-songs?rankId=abc',
+        '/dsh-music/bili/playlist/not-an-id',
+      ]) {
+        const res = makeRes()
+        await handler(makeReq({ method: 'GET', url }), res)
+        const d = JSON.parse(res.body)
+        expect(res.status).toBe(400)
+        expect(d.ok).toBe(false)
+      }
+      const st = makeRes()
+      await handler(makeReq({ method: 'GET', url: '/dsh-music/bili/status' }), st)
+      const sd = JSON.parse(st.body)
+      expect(sd.loggedIn).toBe(false)
+      expect(sd.mid).toBeFalsy()
+      expect(sd.nickname).toBeFalsy()
+    } finally { cleanup() }
+  })
+
   it('accepts the lyric fx pref through the allowlist, drops invalid fx and non-config keys (persistence regression)', async () => {
     // 回归：新配置键若漏出 Host 白名单，POST 会被 sanitizePrefs 静默丢弃，
     // 表现为「歌词动效设置刷新后重置」。fx 必须能存、能 GET 回读；
