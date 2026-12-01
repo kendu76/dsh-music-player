@@ -147,7 +147,9 @@ B 站没有「推荐歌单」「分类歌单」接口，用**分区热门反推*
 
 - `/x/player/wbi/v2` → `subtitle.subtitles[]` → `subtitle_url`（`//aisubtitle.hdslb.com/...json`）
   → `body[{from,to,content}]` → 转 LRC 行（`[mm:ss.xx]文本`），整行显示。
-- 没有字幕的视频：`loadBiliLyric` 静默保持无歌词（不报错、不影响播放）。
+- 没有字幕的视频：`loadBiliLyric` 静默保持无歌词（不报错、不影响播放）。Host 的
+  `/dsh-music/bili/lyric` 把「该视频没有字幕」归一成 `{ok:true,hasLyric:false,lrc:[]}`
+  （HTTP 200），只有真正的网络/风控错误才 502 —— 否则控制台会被绝大多数无字幕视频刷屏。
 - 不提供翻译/罗马音（B 站字幕本身可能含多语言轨，实现取第一条中文/默认轨）。
 
 ## 6. 实现落点
