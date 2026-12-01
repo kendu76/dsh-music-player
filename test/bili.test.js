@@ -19,7 +19,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import crypto from 'node:crypto'
 import {
   md5Hex, getMixinKey, wbiSign, cookieValue, cookieString, pickLoginCookies,
-  normalizeTrack, normalizeFolder, qrSvgDataUrl, UA_WEB,
+  normalizeTrack, normalizeFolder, qrSvgDataUrl, UA_WEB, createQRLogin, checkQRLogin,
 } from '../lib/bili.js'
 
 const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex')
@@ -90,6 +90,11 @@ describe('bili cookie 工具', () => {
     expect(cookieString({ a: '1', b: '', c: null, d: undefined, e: 0 })).toBe('a=1; e=0')
   })
 
+  it('cookieString 把已知键还原成 B 站真实大小写（SESSDATA 大小写敏感）', () => {
+    expect(cookieString({ sessdata: 'abc', dedeuserid: '789', bili_jct: 'csrf', buvid3: 'b3' }))
+      .toBe('SESSDATA=abc; DedeUserID=789; bili_jct=csrf; buvid3=b3')
+  })
+
   it('pickLoginCookies 键统一小写、只保留白名单、忽略空值', () => {
     const out = pickLoginCookies([
       'SESSDATA=abc; Path=/; Domain=.bilibili.com',
@@ -104,6 +109,54 @@ describe('bili cookie 工具', () => {
     expect(out.dedeuserid).toBe('789')
     expect(out.buvid3).toBe('b3value')
     expect(out.unrelated).toBeUndefined()
+  })
+})
+
+describe('bili QR 登录', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('出码 cookie 会带回轮询请求，成功时还原 SESSDATA/DedeUserID 大小写', async () => {
+    const calls = []
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      const u = String(url)
+      const headers = new Headers()
+      calls.push({ url: u, cookie: String((init && init.headers && init.headers.Cookie) || '') })
+      if (u.includes('/qrcode/generate')) {
+        headers.append('set-cookie', 'buvid3=b3dev; Path=/; Domain=.bilibili.com')
+        return new Response(JSON.stringify({ code: 0, data: { qrcode_key: 'key-1', url: 'https://account.bilibili.com/h5/scan' } }), { status: 200, headers })
+      }
+      if (u.includes('/qrcode/poll')) {
+        headers.append('set-cookie', 'SESSDATA=sess%2C1; Path=/; Domain=.bilibili.com')
+        headers.append('set-cookie', 'DedeUserID=42; Path=/; Domain=.bilibili.com')
+        return new Response(JSON.stringify({ code: 0, data: { code: 0, message: '0' } }), { status: 200, headers })
+      }
+      // buvid 补齐接口
+      return new Response(JSON.stringify({ code: 0, data: { b_3: 'spi3', b_4: 'spi4' } }), { status: 200, headers })
+    }))
+
+    const { key } = await createQRLogin()
+    expect(key).toBe('key-1')
+    const r = await checkQRLogin(key)
+    expect(r.status).toBe('success')
+    expect(r.cookie).toContain('SESSDATA=sess%2C1')
+    expect(r.cookie).toContain('DedeUserID=42')
+    expect(r.cookie).not.toMatch(/sessdata=/)
+    const poll = calls.find((c) => c.url.includes('/qrcode/poll'))
+    expect(poll.cookie).toContain('buvid3=b3dev') // 出码设备 cookie 必须带回去
+  })
+
+  it('轮询拿不到 SESSDATA 时返回 failed 而不是一直傻转', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const headers = new Headers()
+      if (String(url).includes('/qrcode/generate')) {
+        return new Response(JSON.stringify({ code: 0, data: { qrcode_key: 'key-2', url: 'https://account.bilibili.com/h5/scan' } }), { status: 200, headers })
+      }
+      return new Response(JSON.stringify({ code: 0, data: { code: 0, message: '0' } }), { status: 200, headers })
+    }))
+    const { key } = await createQRLogin()
+    const r = await checkQRLogin(key)
+    expect(r.status).toBe('failed')
+    expect(r.message).toContain('SESSDATA')
   })
 })
 
