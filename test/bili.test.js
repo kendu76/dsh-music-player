@@ -19,7 +19,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import crypto from 'node:crypto'
 import {
   md5Hex, getMixinKey, wbiSign, cookieValue, cookieString, pickLoginCookies,
-  normalizeTrack, normalizeFolder, qrSvgDataUrl, UA_WEB, createQRLogin, checkQRLogin,
+  canonicalCookie, normalizeTrack, normalizeFolder, qrSvgDataUrl, UA_WEB,
+  createQRLogin, checkQRLogin,
 } from '../lib/bili.js'
 
 const md5 = (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex')
@@ -93,6 +94,15 @@ describe('bili cookie 工具', () => {
   it('cookieString 把已知键还原成 B 站真实大小写（SESSDATA 大小写敏感）', () => {
     expect(cookieString({ sessdata: 'abc', dedeuserid: '789', bili_jct: 'csrf', buvid3: 'b3' }))
       .toBe('SESSDATA=abc; DedeUserID=789; bili_jct=csrf; buvid3=b3')
+  })
+
+  it('canonicalCookie 把旧版全小写 cookie 串规整成 B 站认的大小写', () => {
+    expect(canonicalCookie('sessdata=abc; dedeuserid=42; buvid3=b3; sid=s1'))
+      .toBe('SESSDATA=abc; DedeUserID=42; buvid3=b3; sid=s1')
+    expect(canonicalCookie('')).toBe('')
+    expect(canonicalCookie('garbage')).toBe('')
+    // 大小写重复的键去重（后写的值生效）
+    expect(canonicalCookie('sessdata=old; SESSDATA=new')).toBe('SESSDATA=new')
   })
 
   it('pickLoginCookies 键统一小写、只保留白名单、忽略空值', () => {

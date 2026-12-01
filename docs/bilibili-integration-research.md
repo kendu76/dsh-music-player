@@ -109,6 +109,11 @@ dash.audio[] = [{ id: 30280, base_url: 'https://.../....m4s?...', bandwidth: 203
 
 - 与网易云（unikey）同级简单：**无需设备注册、无需二次换票**；成功态直接落在 Set-Cookie。
 - cookie 只需登录字段（`pickLoginCookies` 白名单），不保存整个请求头；`bili_jct` 是写操作的 csrf。
+- **cookie 名大小写敏感**：`SESSDATA` / `DedeUserID` 写成小写后 nav 会认成未登录（实测：同一份
+  cookie 小写时 `getAccount` 返回 null、还原大小写后能读到账号）。因此落盘/读盘都走
+  `canonicalCookie` 规整，旧版本存下的全小写文件在启动时自动修复并回写。
+- 轮询要带上出码那一步下发的设备 cookie（`buvid3`/`b_nut` 等）：出码与轮询必须看起来是同一台设备，
+  官方 web 也是共用一个 cookie jar。
 - Host 侧 `checkQRLogin` 会把「成功但没取到 SESSDATA」降级为 `failed` 并给出可读原因。
 
 ## 3. 歌单维度：收藏夹 + 合集（B 站没有歌单）
