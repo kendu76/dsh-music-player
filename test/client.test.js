@@ -401,6 +401,18 @@ async function fetchStub(url, opts) {
     if (pl) { pl.count = 0; pl.missing = 0; pl.tracks = [] }
     return jsonRes({ ok: true, cleared: 1, playlist: pl })
   }
+  // B 站：匿名状态 + 推荐/分类/分区榜/搜索夹具（面板测试用）
+  if (u === '/dsh-music/bili/status') return jsonRes({ loggedIn: false, mid: '', nickname: '', avatar: '', level: 0 })
+  if (u === '/dsh-music/bili/playlists') {
+    return jsonRes({ ok: true, playlists: [
+      { id: '1052622027', name: 'B站测试收藏夹', creator: 'UP主甲', cover: '', trackCount: 2, playCount: 1000, description: '公开收藏夹', source: 'bili', link: '', kind: 'own' },
+    ] })
+  }
+  if (u === '/dsh-music/bili/playlist-categories') return jsonRes({ ok: true, categories: [{ id: '3', name: '音乐', group: 'B 站分区' }] })
+  if (u === '/dsh-music/bili/top-lists') return jsonRes({ ok: true, groups: [{ id: '', name: '', toplists: [{ id: '3', name: '音乐', intro: '', cover: '' }] }] })
+  if (u.startsWith('/dsh-music/bili/search')) {
+    return jsonRes({ ok: true, results: [{ id: 'BV1GJ411x7h7', bvid: 'BV1GJ411x7h7', title: 'B站测试视频', artists: ['UP主甲'], interval: 213, fee: 0, source: 'bili' }], total: 1, page: 1 })
+  }
   return jsonRes({})
 }
 
@@ -1203,6 +1215,52 @@ describe('dsh-music-player client render smoke', () => {
     expect(empties.some((t) => (t || '').includes('开始搜索'))).toBe(true)
     expect(stations.some((t) => t.includes('热门台A'))).toBe(false)
     expect(radioPane.querySelector('.dsh-music-qq-input')).toBeTruthy()
+  })
+
+  it('B站 tab：匿名可浏览（无登录门禁），五个子视图与搜索入口正常', async () => {
+    // 回归：B 站是四源里唯一「不登录也能用」的——扫码只影响收藏夹；面板不应像
+    // QQ/酷狗/网易云那样先弹二维码门禁。默认落在「推荐」，也能切到 5 个子视图。
+    vi.resetModules()
+    await bootClient()
+    const bar = registered.find((r) => r.id === 'music-player-bar').elementFactory()
+    const panel = registered.find((r) => r.id === 'music-player-panel').elementFactory()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    act(() => { root.render(React.createElement('div', null, bar, panel)) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    act(() => { container.querySelector('button[title="打开播放列表"]').dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    const biliTab = [...container.querySelectorAll('.dsh-music-tab')].find((b) => b.textContent === 'B站')
+    expect(biliTab).toBeTruthy()
+    act(() => { biliTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+
+    const biliPane = [...container.querySelectorAll('.dsh-music-qq-pane')].find((p) => p.style.display !== 'none')
+    expect(biliPane).toBeTruthy()
+    // 未登录也没有门禁页：直接是普通面板，工具栏给「登录 B 站」入口
+    expect(biliPane.querySelector('.dsh-music-qq-login-btn')).toBeNull()
+    expect(biliPane.textContent).toContain('登录 B 站')
+    const tabs = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].map((b) => b.textContent)
+    expect(tabs).toEqual(['收藏夹', '推荐', '分区', '分区榜', '搜索'])
+
+    // 推荐视图渲染公开收藏夹卡片
+    const recTabBtn = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '推荐')
+    act(() => { recTabBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(await waitForText(biliPane, '.dsh-music-playlist-name', 'B站测试收藏夹')).toBeTruthy()
+
+    // 搜索视图：输入框出现（匿名可用）
+    const searchTab = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '搜索')
+    act(() => { searchTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(biliPane.querySelector('.dsh-music-qq-input')).toBeTruthy()
+
+    // 收藏夹视图：未登录只给登录入口，而不是报错
+    const mineTab = [...biliPane.querySelectorAll('.dsh-music-qq-viewtab')].find((b) => b.textContent === '收藏夹')
+    act(() => { mineTab.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)) })
+    expect(biliPane.textContent).toContain('登录后可查看')
   })
 
   it('电台 tab：中文电台视图实时加载 CN 目录，纯流可播、HLS 台灰显不可播', async () => {
